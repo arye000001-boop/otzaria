@@ -753,6 +753,7 @@ class _PageShapeScreenState extends State<PageShapeScreen>
             commentators: group.commentators
                 .where(selectableCommentators.contains)
                 .toList(),
+            targetsByTitle: group.targetsByTitle,
           ),
         )
         .where((group) => group.commentators.isNotEmpty)
