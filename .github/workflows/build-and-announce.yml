@@ -772,8 +772,11 @@ jobs:
       - name: Verify permanent SDK and complete Windows x64 bundle
         shell: pwsh
         run: |
-          python tool/ci/validate_otzaria_windows_release.py --arch x64 --project-root . --evidence "$env:RUNNER_TEMP/otzaria-release-verification-x64" --allow-generated-calendar-credentials
-          if ($LASTEXITCODE -ne 0) { throw 'Permanent Windows release verification failed.' }
+          python tool/ci/validate_otzaria_windows_release.py --arch x64 --project-root . --evidence "$env:RUNNER_TEMP/otzaria-release-verification-x64" --allow-generated-calendar-credentials 2>&1 | Tee-Object -Variable verifyOutput
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error title=verify::$(($verifyOutput | Out-String) -replace '\r?\n', '%0A')"
+            throw 'Permanent Windows release verification failed.'
+          }
 
       # המעדכן העצמאי נכנס לתיקיית הבנייה לפני האריזה, ולכן הוא נארז ל-ZIP,
       # למתקין ולמניפסט קובצי ההתקנה בלי שינוי ב-otzaria.iss.
