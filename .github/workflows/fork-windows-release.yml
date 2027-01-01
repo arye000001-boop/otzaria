@@ -1,0 +1,442 @@
+name: Fork Windows release
+'on':
+  push:
+    branches:
+    - release/**
+permissions:
+  contents: write
+concurrency:
+  group: fork-release
+  cancel-in-progress: true
+jobs:
+  x64:
+    runs-on: windows-2025
+    env:
+      VC_REDIST_URL: https://download.visualstudio.microsoft.com/download/pr/ebdab8e5-1d7b-4d9f-a11b-cbb1720c3b12/843068991DAAA1F73AD9F6239BCE4D0F6A07A51F18C37EA2A867E9BECA71295C/VC_redist.x64.exe
+      VC_REDIST_SHA256: 843068991DAAA1F73AD9F6239BCE4D0F6A07A51F18C37EA2A867E9BECA71295C
+      VC_REDIST_MIN_VERSION: 14.51.36247.0
+      SIGN_WINDOWS: 'false'
+      BUILD_WINDOWS_FULL: 'false'
+      GH_REPO: ${{ github.repository }}
+      TAG: 0.9.99
+    steps:
+    - name: Clone repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Set up Flutter
+      uses: ./.github/actions/setup-flutter
+      with:
+        flutter-version: 3.50.1
+        cache: true
+        cache-suffix: patched-engine
+    - name: Verify permanent Flutter Windows engine
+      uses: ./.github/actions/patched-flutter-engine
+      with:
+        arch: x64
+    - name: Install Inno Setup (project script + fallback)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (Test-Path .\installer\install_inno_setup.ps1) {
+          Write-Host "Running local installer script..."
+          .\installer\install_inno_setup.ps1
+        } else {
+          Write-Host "Local installer script not found, skipping."
+        }
+        if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "Installing Inno Setup via winget..."
+            winget install -e --id JRSoftware.InnoSetup --version 6.7.1 --silent --accept-package-agreements --accept-source-agreements
+          } else {
+            Write-Host "winget not found, installing via Chocolatey..."
+            choco upgrade innosetup --version 6.7.1 --allow-downgrade -y --no-progress
+          }
+        }
+        $iscc = (Get-ChildItem "C:\Program Files*\Inno Setup 6\ISCC.exe" -Recurse -ErrorAction SilentlyContinue |
+                 Select-Object -First 1 -ExpandProperty FullName)
+        if (-not $iscc) { throw "ISCC.exe not found after installation" }
+        "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+        Write-Host "ISCC resolved to: $iscc"
+    - name: Fetch biographies data
+      uses: ./.github/actions/fetch-biographies
+    - name: Flutter dependencies (for the search engine step)
+      shell: bash
+      run: |
+        git config --global core.longpaths true
+        flutter pub get --enforce-lockfile
+    - name: Search engine from source (pinned commit)
+      uses: ./.github/actions/seforim-engine-from-source
+    - name: Prepare Flutter dependencies for Windows release
+      shell: pwsh
+      run: |
+        # תלות git על מונורפו נכשלת ב-checkout ("Filename too long") ומשאירה
+        # עץ חלקי, ואז הקומפילציה נופלת על קובץ חסר במקום על ה-clone.
+        git config --global core.longpaths true
+        flutter pub get --enforce-lockfile
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Generate the settings .g.dart files: search index + translation catalog.
+        dart run tool/generate_search_index.dart
+        dart run tool/generate_settings_l10n.dart
+    - name: Bundle latest VC++ Redistributable runtime DLLs (app-local)
+      shell: pwsh
+      run: |
+        # מטרה: לארוז את ה-DLLs של MSVC runtime (MSVCP140 וחבריו) ליד
+        # otzaria.exe כך שיינטענו ע"י סדר חיפוש ה-DLL של ויינדוס במקום
+        # הגרסה שמותקנת ב-System32 אצל המשתמש. רקע: גרסה ספציפית של
+        # MSVCP140.dll (14.36.32532.0 שהגיעה עם VS 2022 17.6, יוני 2023)
+        # מכילה NULL-deref ב-+0x12f58 שמקריס כל std::string concat
+        # בקוד החם של flutter_inappwebview, ובלי שדרוג מבחוץ הוא נשאר
+        # תקוע במכונת המשתמש. בנדול app-local פותר את זה לכל מסלולי
+        # ההפצה (regular installer, full installer, ו-portable ZIP) —
+        # אף אחד מהם כבר לא מריץ vc_redist.x64.exe בהתקנה
+        # (גם FULL הוסר אחרי שהוכח שה-bundling app-local מספיק).
+        #
+        # הגרסה מקובעת ב-env (VC_REDIST_URL + VC_REDIST_SHA256 + VC_REDIST_MIN_VERSION)
+        # ולא מוורדת מ-aka.ms הזז, כך שאותו vc_redist.x64.exe יורד בכל
+        # בנייה. אחרי ההורדה מתבצע אימות SHA-256. מתקינים אותו על ה-runner
+        # (שהוא VM זמני) ואז מעתיקים את ה-DLLs מ-System32 ל-installer\vcredist\x64.
+        # ה-install(DIRECTORY) ב-CMakeLists קולט אותם משם וממקם ליד otzaria.exe
+        # בתיקיית Release; כל מסלולי ההפצה אחר כך מורידים מאותה Release\*.
+        #
+        # windows-2022 מגיעה עם VC Redist חדש מכל redist ציבורי, אז /install
+        # מחזיר 1638 (no-op) ו-System32 נשארת עם גרסת הראנר. לכן לא דורשים
+        # שוויון אלא רף תחתון: System32 >= VC_REDIST_MIN_VERSION. ה-DLLs
+        # שמועתקים הם של הראנר (>= הרף), וזה בטוח.
+        $ErrorActionPreference = 'Stop'
+        if (-not (Test-Path "installer\vc_redist.x64.exe")) {
+          Write-Host "Downloading pinned vc_redist.x64.exe ($env:VC_REDIST_URL)..."
+          Invoke-WebRequest -Uri $env:VC_REDIST_URL -OutFile "installer\vc_redist.x64.exe"
+        } else {
+          Write-Host "vc_redist.x64.exe already present, reusing"
+        }
+        $actualHash = (Get-FileHash "installer\vc_redist.x64.exe" -Algorithm SHA256).Hash
+        if ($actualHash -ne $env:VC_REDIST_SHA256) {
+          throw "vc_redist.x64.exe SHA-256 mismatch — expected $env:VC_REDIST_SHA256 but got $actualHash"
+        }
+        Write-Host "vc_redist.x64.exe SHA-256 verified: $actualHash"
+        Write-Host "Installing vc_redist.x64.exe on the runner..."
+        $proc = Start-Process -FilePath "installer\vc_redist.x64.exe" `
+          -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru
+        # exit codes: 0=success, 1638=newer-version-already-installed, 3010=ok-needs-reboot
+        if ($proc.ExitCode -notin @(0, 1638, 3010)) {
+          throw "vc_redist.x64.exe install failed with exit code $($proc.ExitCode)"
+        }
+        Write-Host "vc_redist exit code: $($proc.ExitCode)"
+        # רף תחתון: ודא ש-System32 לא ישן מ-VC_REDIST_MIN_VERSION. אם זה
+        # נכשל — או שה-/install נכשל בשקט, או שה-runner image ישן באופן
+        # בלתי צפוי — ואז עוצרים במקום לשלוח DLLs מתחת לרף.
+        $msvcpPath = Join-Path $env:SystemRoot 'System32\msvcp140.dll'
+        if (-not (Test-Path $msvcpPath)) {
+          throw "msvcp140.dll missing from $msvcpPath after vc_redist install — something is wrong with the runner image"
+        }
+        $actualMsvcpVersion = (Get-Item $msvcpPath).VersionInfo.FileVersionRaw
+        if ($actualMsvcpVersion -lt [version]$env:VC_REDIST_MIN_VERSION) {
+          $msg = @(
+            'VC++ runtime on runner is OLDER than the pinned minimum.',
+            "  System32\msvcp140.dll:          $actualMsvcpVersion",
+            "  required VC_REDIST_MIN_VERSION:  $env:VC_REDIST_MIN_VERSION",
+            '',
+            'The pinned vc_redist.x64.exe should have raised System32 to at least',
+            'this version. If this fires, the download/install step likely failed,',
+            'or the runner image is unexpectedly old.',
+            '',
+            'To raise the floor: resolve aka.ms/vc14/vc_redist.x64.exe, then update',
+            'VC_REDIST_URL / VC_REDIST_SHA256 / VC_REDIST_MIN_VERSION together.'
+          ) -join "`n"
+          throw $msg
+        }
+        Write-Host "System32 msvcp140.dll ($actualMsvcpVersion) meets minimum $env:VC_REDIST_MIN_VERSION"
+        ./tool/windows/stage_vc_runtime.ps1 -Arch x64 -Destination 'installer\vcredist\x64'
+    - name: Build Flutter Windows app
+      shell: pwsh
+      env:
+        UseMultiToolTask: 'true'
+        EnforceProcessCountAcrossBuilds: 'true'
+        CMAKE_BUILD_PARALLEL_LEVEL: '4'
+        OTZARIA_DISTRIBUTION_BUILD: 'false'
+      run: |
+        # קובץ הסמלים מפענח את פריימי ה-Dart (app.so+0x…) בדוחות התקיעה.
+        New-Item -ItemType Directory -Force -Path build\dart-symbols | Out-Null
+        $symbols = Join-Path $PWD 'build\dart-symbols\otzaria-dart-symbols-windows-x64.debug'
+        flutter build windows --release --verbose "--dart-define=OTZARIA_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)" "--dart-define=OTZARIA_DISTRIBUTION_BUILD=$env:OTZARIA_DISTRIBUTION_BUILD" "--dart-define=OTZARIA_ENGINE_SHA256=$env:PATCHED_FLUTTER_DLL_SHA256" "--extra-gen-snapshot-options=--save-debugging-info=$symbols" 2>&1 | Tee-Object -FilePath build.log
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $bundledSha = (Get-FileHash -Algorithm SHA256 -LiteralPath 'build\windows\x64\runner\Release\flutter_windows.dll').Hash.ToLowerInvariant()
+        if ($bundledSha -ne $env:PATCHED_FLUTTER_DLL_SHA256) {
+          throw "Bundled flutter_windows.dll ($bundledSha) is not the patched engine ($env:PATCHED_FLUTTER_DLL_SHA256)"
+        }
+    - name: Verify permanent SDK and complete Windows x64 bundle
+      shell: pwsh
+      run: |
+        python tool/ci/validate_otzaria_windows_release.py --arch x64 --project-root . --evidence "$env:RUNNER_TEMP/otzaria-release-verification-x64" --allow-generated-calendar-credentials
+        if ($LASTEXITCODE -ne 0) { throw 'Permanent Windows release verification failed.' }
+    - name: Build differential updater helper (x64)
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        dart compile exe tool/updater/otzaria_updater.dart `
+          -o "build\windows\x64\runner\Release\otzaria_updater.exe"
+        if ($LASTEXITCODE -ne 0) { throw "updater helper build failed" }
+        ./tool/windows/Set-OtzariaVersionInfo.ps1 -File "build\windows\x64\runner\Release\otzaria_updater.exe" -Version (Select-String -Path pubspec.yaml -Pattern '^version:').Line.Split(' ')[1]
+    - name: Stage pinned third-party tools (x64)
+      shell: pwsh
+      run: ./tool/signing/windows/stage_third_party.ps1 -Destination "build\windows\x64\runner\Release" -Tool zstd.exe
+    - name: Zip Windows build
+      shell: pwsh
+      run: |
+        Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath otzaria-windows.zip
+        # portable.marker הופך את ה-ZIP לנייד באמת: כל הנתונים נשמרים
+        # בתיקיית otzaria_data ליד ה-EXE (ראה lib/core/app_paths.dart →
+        # isPortable). ה-marker מתווסף ל-ZIP בלבד ולא לתיקיית Release —
+        # המתקינים (regular/full) נבנים מאותה תיקייה בהמשך ואסור
+        # שההתקנות הרגילות יהפכו לניידות.
+        $marker = Join-Path $env:RUNNER_TEMP 'portable.marker'
+        New-Item -ItemType File -Path $marker -Force | Out-Null
+        Compress-Archive -Path $marker -Update -DestinationPath otzaria-windows.zip
+    - name: Smoke test the portable ZIP
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $dir = Join-Path $env:RUNNER_TEMP 'portable-smoke'
+        Expand-Archive -LiteralPath otzaria-windows.zip -DestinationPath $dir -Force
+        if (-not (Test-Path "$dir\portable.marker")) { throw 'portable.marker is missing from the ZIP' }
+        $p = Start-Process -FilePath "$dir\otzaria.exe" -WorkingDirectory $dir -PassThru
+        Start-Sleep -Seconds 60
+        if ($p.HasExited) { throw "otzaria.exe exited early with code $($p.ExitCode)" }
+        $p.Refresh()
+        Write-Host "::notice::smoke x64: running after 60s, responding=$($p.Responding), window='$($p.MainWindowTitle)', otzaria_data=$(Test-Path "$dir\otzaria_data")"
+        try {
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\smoke-x64.png")
+        } catch { Write-Host "::warning::screenshot failed: $_" }
+        if (-not $p.Responding) { throw 'otzaria.exe is not responding' }
+        if (-not (Test-Path "$dir\otzaria_data")) { throw 'portable data folder was not created' }
+        Stop-Process -Id $p.Id -Force
+    - name: Publish the release (portable first)
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Copy-Item otzaria-windows.zip otzaria-0.9.99-windows-portable-x64.zip
+        $hash = (Get-FileHash otzaria-0.9.99-windows-portable-x64.zip -Algorithm SHA256).Hash.ToLower()
+        @"
+        ## אוצריא 0.9.99 ל-Windows (בנייה לא רשמית ממזלג)
+
+        **גרסה ניידת:** הורידו את ``otzaria-0.9.99-windows-portable-x64.zip``, חלצו לתיקייה והפעילו את ``otzaria.exe``.
+        הנתונים נשמרים בתיקייה ``otzaria_data`` ליד התוכנה. הספרייה אינה כלולה בקובץ.
+
+        הקבצים אינם חתומים דיגיטלית, ולכן Windows עשוי להציג אזהרת SmartScreen.
+
+        קומיט מקור: $env:GITHUB_SHA
+        SHA-256 (ZIP x64): $hash
+        "@ | Set-Content -Encoding utf8 notes.md
+        gh release create $env:TAG otzaria-0.9.99-windows-portable-x64.zip smoke-x64.png --target $env:GITHUB_SHA --title "Otzaria 0.9.99" --notes-file notes.md --latest
+        if ($LASTEXITCODE -ne 0) { throw 'release creation failed' }
+    - name: Build and upload the installer
+      continue-on-error: true
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        .\installer\download_bundled_plugins.ps1 -Platform windows
+        & ./tool/release/fetch_assistant_art.ps1
+        . ./tool/windows/OtzariaVersion.ps1; $null = Set-OtzariaVersionEnvironment -Version (Get-OtzariaPubspecVersion)
+        & "$env:ISCC" @(& ./tool/signing/windows/inno_args.ps1 -Required:$false) "/DReleaseTag=" "/DPinnedFingerprints=" installer\otzaria.iss
+        if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
+        gh release upload $env:TAG "installer/otzaria-0.9.99-windows.exe" --clobber
+        if ($LASTEXITCODE -ne 0) { throw 'installer upload failed' }
+    - name: Report build errors
+      if: failure()
+      shell: pwsh
+      run: 'if (Test-Path build.log) { $t = (Select-String -Path build.log -Pattern ''error [A-Z]+\d+|: Error:|error:|FAILED'' | Select-Object -First 25 | ForEach-Object Line) -join ''%0A''; if ($t) { Write-Host "::error::$t" } }'
+  arm64:
+    needs: x64
+    runs-on: windows-11-arm
+    env:
+      SIGN_WINDOWS: 'false'
+      BUILD_WINDOWS_FULL: 'false'
+      GH_REPO: ${{ github.repository }}
+      TAG: 0.9.99
+    steps:
+    - name: Clone repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Set up permanent Flutter SDK (arm64)
+      uses: ./.github/actions/setup-flutter
+      with:
+        flutter-version: 3.50.1
+        cache-suffix: patched-engine
+        cache: false
+    - name: Verify permanent Flutter Windows engine
+      uses: ./.github/actions/patched-flutter-engine
+      with:
+        arch: arm64
+    - name: Install Inno Setup (project script + fallback)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (Test-Path .\installer\install_inno_setup.ps1) {
+          Write-Host "Running local installer script..."
+          .\installer\install_inno_setup.ps1
+        } else {
+          Write-Host "Local installer script not found, skipping."
+        }
+        if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "Installing Inno Setup via winget..."
+            winget install -e --id JRSoftware.InnoSetup --version 6.7.1 --silent --accept-package-agreements --accept-source-agreements
+          } else {
+            Write-Host "winget not found, installing via Chocolatey..."
+            choco upgrade innosetup --version 6.7.1 --allow-downgrade -y --no-progress
+          }
+        }
+        # הסקריפט של הפרויקט מתקין לעיתים per-user — מחפשים גם שם.
+        $iscc = (Get-ChildItem "C:\Program Files*\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" -Recurse -ErrorAction SilentlyContinue |
+                 Select-Object -First 1 -ExpandProperty FullName)
+        if (-not $iscc) { throw "ISCC.exe not found after installation" }
+        "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+        Write-Host "ISCC resolved to: $iscc"
+    - name: Fetch biographies data
+      uses: ./.github/actions/fetch-biographies
+    - name: Flutter dependencies (for the search engine step)
+      shell: bash
+      run: |
+        git config --global core.longpaths true
+        flutter pub get --enforce-lockfile
+    - name: Search engine from source (pinned commit)
+      uses: ./.github/actions/seforim-engine-from-source
+      with:
+        rust-host: aarch64-pc-windows-msvc
+    - name: Prepare Flutter dependencies for Windows release
+      shell: pwsh
+      run: |
+        git config --global core.longpaths true
+        flutter pub get --enforce-lockfile
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dart run tool/generate_search_index.dart
+        dart run tool/generate_settings_l10n.dart
+    - name: Bundle VC++ Redistributable runtime DLLs (app-local, ARM64)
+      shell: pwsh
+      run: ./tool/windows/stage_vc_runtime.ps1 -Arch arm64 -Destination 'installer\vcredist\arm64'
+    - name: Build Flutter Windows app (ARM64)
+      shell: pwsh
+      env:
+        UseMultiToolTask: 'true'
+        EnforceProcessCountAcrossBuilds: 'true'
+        CMAKE_BUILD_PARALLEL_LEVEL: '4'
+        OTZARIA_DISTRIBUTION_BUILD: 'false'
+      run: |
+        New-Item -ItemType Directory -Force -Path build\dart-symbols | Out-Null
+        $symbols = Join-Path $PWD 'build\dart-symbols\otzaria-dart-symbols-windows-arm64.debug'
+        flutter build windows --release --verbose "--dart-define=OTZARIA_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)" "--dart-define=OTZARIA_DISTRIBUTION_BUILD=$env:OTZARIA_DISTRIBUTION_BUILD" "--dart-define=OTZARIA_ENGINE_SHA256=$env:PATCHED_FLUTTER_DLL_SHA256" "--extra-gen-snapshot-options=--save-debugging-info=$symbols" 2>&1 | Tee-Object -FilePath build.log
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $bundledSha = (Get-FileHash -Algorithm SHA256 -LiteralPath 'build\windows\arm64\runner\Release\flutter_windows.dll').Hash.ToLowerInvariant()
+        if ($bundledSha -ne $env:PATCHED_FLUTTER_DLL_SHA256) {
+          throw "Bundled flutter_windows.dll ($bundledSha) is not the patched engine ($env:PATCHED_FLUTTER_DLL_SHA256)"
+        }
+        if (-not (Test-Path 'build\windows\arm64\runner\Release\otzaria.exe')) {
+          throw 'Expected an arm64 build output — the tool built a different architecture'
+        }
+    - name: Verify permanent SDK and complete Windows arm64 bundle
+      shell: pwsh
+      run: |
+        python tool/ci/validate_otzaria_windows_release.py --arch arm64 --project-root . --evidence "$env:RUNNER_TEMP/otzaria-release-verification-arm64" --allow-generated-calendar-credentials
+        if ($LASTEXITCODE -ne 0) { throw 'Permanent Windows release verification failed.' }
+    - name: Build differential updater helper (ARM64)
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        dart compile exe tool/updater/otzaria_updater.dart `
+          -o "build\windows\arm64\runner\Release\otzaria_updater.exe"
+        if ($LASTEXITCODE -ne 0) { throw "updater helper build failed" }
+        ./tool/windows/Set-OtzariaVersionInfo.ps1 -File "build\windows\arm64\runner\Release\otzaria_updater.exe" -Version (Select-String -Path pubspec.yaml -Pattern '^version:').Line.Split(' ')[1]
+    - name: Stage pinned third-party tools (ARM64)
+      shell: pwsh
+      run: ./tool/signing/windows/stage_third_party.ps1 -Destination "build\windows\arm64\runner\Release" -Tool zstd.exe
+    - name: Zip Windows ARM64 build
+      shell: pwsh
+      run: |
+        # "_" ולא "-": ממוין אחרי otzaria-windows.zip, שגרסאות עד 0.9.96 בוחרות לפי סדר.
+        Compress-Archive -Path "build\windows\arm64\runner\Release\*" -DestinationPath otzaria-windows_arm64.zip
+        # portable.marker — ראה ההסבר בשלב המקביל ב-build_windows.
+        $marker = Join-Path $env:RUNNER_TEMP 'portable.marker'
+        New-Item -ItemType File -Path $marker -Force | Out-Null
+        Compress-Archive -Path $marker -Update -DestinationPath otzaria-windows_arm64.zip
+    - name: Smoke test the portable ZIP
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $dir = Join-Path $env:RUNNER_TEMP 'portable-smoke'
+        Expand-Archive -LiteralPath otzaria-windows_arm64.zip -DestinationPath $dir -Force
+        if (-not (Test-Path "$dir\portable.marker")) { throw 'portable.marker is missing from the ZIP' }
+        $p = Start-Process -FilePath "$dir\otzaria.exe" -WorkingDirectory $dir -PassThru
+        Start-Sleep -Seconds 60
+        if ($p.HasExited) { throw "otzaria.exe exited early with code $($p.ExitCode)" }
+        $p.Refresh()
+        Write-Host "::notice::smoke arm64: running after 60s, responding=$($p.Responding), window='$($p.MainWindowTitle)', otzaria_data=$(Test-Path "$dir\otzaria_data")"
+        try {
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\smoke-arm64.png")
+        } catch { Write-Host "::warning::screenshot failed: $_" }
+        if (-not $p.Responding) { throw 'otzaria.exe is not responding' }
+        if (-not (Test-Path "$dir\otzaria_data")) { throw 'portable data folder was not created' }
+        Stop-Process -Id $p.Id -Force
+    - name: Upload the ARM64 portable ZIP
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |-
+        Copy-Item otzaria-windows_arm64.zip otzaria-0.9.99-windows-portable-arm64.zip
+        gh release upload $env:TAG otzaria-0.9.99-windows-portable-arm64.zip smoke-arm64.png --clobber
+        if ($LASTEXITCODE -ne 0) { throw 'upload failed' }
+    - name: Build and upload the installer
+      continue-on-error: true
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        .\installer\download_bundled_plugins.ps1 -Platform windows
+        & ./tool/release/fetch_assistant_art.ps1
+        . ./tool/windows/OtzariaVersion.ps1; $null = Set-OtzariaVersionEnvironment -Version (Get-OtzariaPubspecVersion)
+        & "$env:ISCC" @(& ./tool/signing/windows/inno_args.ps1 -Required:$false) "/DReleaseTag=" "/DPinnedFingerprints=" /DAppArch=arm64 installer\otzaria.iss
+        if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
+        gh release upload $env:TAG "installer/otzaria-0.9.99-windows_arm64.exe" --clobber
+        if ($LASTEXITCODE -ne 0) { throw 'installer upload failed' }
+    - name: Report build errors
+      if: failure()
+      shell: pwsh
+      run: 'if (Test-Path build.log) { $t = (Select-String -Path build.log -Pattern ''error [A-Z]+\d+|: Error:|error:|FAILED'' | Select-Object -First 25 | ForEach-Object Line) -join ''%0A''; if ($t) { Write-Host "::error::$t" } }'
+  checks:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+    - name: Clone repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Set up Flutter
+      uses: ./.github/actions/setup-flutter
+      with:
+        flutter-version: 3.50.1
+        cache: true
+        cache-suffix: patched-engine
+    - name: Analyze and test (informational)
+      shell: bash
+      run: |
+        flutter pub get --enforce-lockfile
+        dart run tool/generate_search_index.dart
+        dart run tool/generate_settings_l10n.dart
+        flutter analyze > an.log 2>&1 || true
+        grep -E "error|warning|issues? found" an.log | head -9 | while read -r l; do echo "::warning::$l"; done
+        flutter test --reporter github --timeout 120s
